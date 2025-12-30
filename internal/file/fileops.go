@@ -1,6 +1,7 @@
 package file
 
 import (
+	"crypto/ecdsa"
 	"crypto/rsa"
 	"encoding/hex"
 	"flag"
@@ -12,21 +13,20 @@ import (
 	"github.com/okavatti/basilisk/m/internal/keys"
 )
 
-// CmdEncrypt encrypts an inline string; supports --pass with KDF choice and Argon2 params
 func CmdEncrypt(args []string) {
 	fs := flag.NewFlagSet("encrypt", flag.ExitOnError)
-	pub := fs.String("pub", "", "public key PEM file (required unless --pass used)")
-	encSpec := fs.String("encode", "", "comma-separated encode methods to apply before encryption")
-	utf16le := fs.Bool("utf16le", false, "treat input text as UTF-16LE")
-	utf16be := fs.Bool("utf16be", false, "treat input text as UTF-16BE")
+	pub := fs.String("pub", "", "public key PEM file")
+	encSpec := fs.String("encode", "", "comma-separated encode methods")
+	utf16le := fs.Bool("utf16le", false, "treat input as UTF-16LE")
+	utf16be := fs.Bool("utf16be", false, "treat input as UTF-16BE")
 	rot := fs.Int("n", 13, "rotation amount for rotN")
-	alg := fs.String("alg", encrypto.AlgAESGCM, "symmetric algorithm: aes-gcm|chacha20-poly1305|blowfish-cbc-hmac")
-	pass := fs.String("pass", "", "password string -> use password-mode encryption")
+	alg := fs.String("alg", encrypto.AlgAESGCM, "encryption algorithm")
+	pass := fs.String("pass", "", "password for password-mode")
 	kdf := fs.String("kdf", encrypto.KDFScrypt, "kdf: scrypt|argon2i|argon2d|argon2id")
-	// argon2 tunables
-	kdfTime := fs.Uint("kdfTime", uint(encrypto.DefaultArgonTime), "Argon2 time parameter")
-	kdfMemory := fs.Uint("kdfMemory", uint(encrypto.DefaultArgonMemory), "Argon2 memory parameter (KiB)")
+	kdfTime := fs.Uint("kdfTime", uint(encrypto.DefaultArgonTime), "Argon2 time")
+	kdfMemory := fs.Uint("kdfMemory", uint(encrypto.DefaultArgonMemory), "Argon2 memory (KiB)")
 	kdfThreads := fs.Uint("kdfThreads", uint(encrypto.DefaultArgonThreads), "Argon2 threads")
+	keyType := fs.String("keytype", "rsa", "key type: rsa|ec|kyber")
 	fs.Parse(args)
 
 	rest := fs.Args()
@@ -54,7 +54,7 @@ func CmdEncrypt(args []string) {
 		}
 	}
 
-	// password-mode encryption
+	// Password-mode encryption
 	if *pass != "" {
 		var aparams *encrypto.ArgonParams
 		if *kdf != encrypto.KDFScrypt {
@@ -73,39 +73,74 @@ func CmdEncrypt(args []string) {
 		return
 	}
 
-	// otherwise hybrid RSA encrypt
+	// Public key encryption
 	if *pub == "" {
-		fmt.Fprintln(os.Stderr, "missing --pub (or provide --pass for password-mode)")
+		fmt.Fprintln(os.Stderr, "missing --pub (or provide --pass)")
 		fs.Usage()
 		os.Exit(2)
 	}
-	pubKey, err := keys.LoadPublicKey(*pub)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "load public key:", err)
-		os.Exit(1)
+
+	var blob []byte
+	switch *keyType {
+	case "rsa":
+		pubKey, err := keys.LoadPublicKey(*pub)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "load public key:", err)
+			os.Exit(1)
+		}
+		blob, err = encrypto.EncryptHybrid(data, pubKey, *alg)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "encrypt (RSA hybrid):", err)
+			os.Exit(1)
+		}
+
+	case "ec":
+		ecPubKey, err := keys.LoadECPublicKey(*pub)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "load EC public key:", err)
+			os.Exit(1)
+		}
+		blob, err = encrypto.EncryptEC(data, ecPubKey, *alg)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "encrypt (EC):", err)
+			os.Exit(1)
+		}
+
+	case "kyber", "kyber768":
+		kyberPub, err := os.ReadFile(*pub)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "load Kyber public key:", err)
+			os.Exit(1)
+		}
+		blob, err = encrypto.EncryptKyber768(data, kyberPub)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "encrypt (Kyber):", err)
+			os.Exit(1)
+		}
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown key type: %s\n", *keyType)
+		os.Exit(2)
 	}
-	blob, err := encrypto.EncryptHybrid(data, pubKey, *alg)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "encrypt (hybrid):", err)
-		os.Exit(1)
-	}
+
 	fmt.Println(hex.EncodeToString(blob))
 }
 
-// CmdDecrypt decrypts inline blob; supports password-mode decryption by providing --pass
 func CmdDecrypt(args []string) {
 	fs := flag.NewFlagSet("decrypt", flag.ExitOnError)
-	priv := fs.String("priv", "", "private key PEM file (required for RSA-wrapped blobs)")
-	decSpec := fs.String("decode", "", "comma-separated decode methods to apply after decryption")
+	priv := fs.String("priv", "", "private key PEM file")
+	decSpec := fs.String("decode", "", "comma-separated decode methods")
 	utf16le := fs.Bool("utf16le", false, "treat output as UTF-16LE")
 	utf16be := fs.Bool("utf16be", false, "treat output as UTF-16BE")
 	rot := fs.Int("n", 13, "rotation amount for rotN")
-	pass := fs.String("pass", "", "password string to decrypt password-mode blob")
+	pass := fs.String("pass", "", "password for password-mode blob")
+	keyType := fs.String("keytype", "rsa", "key type: rsa|ec|kyber")
+	alg := fs.String("alg", "", "algorithm (required for EC)")
 	fs.Parse(args)
 
 	rest := fs.Args()
 	if len(rest) < 1 {
-		fmt.Fprintln(os.Stderr, "missing encrypted input (hex or raw)")
+		fmt.Fprintln(os.Stderr, "missing encrypted input")
 		fs.Usage()
 		os.Exit(2)
 	}
@@ -115,19 +150,70 @@ func CmdDecrypt(args []string) {
 		encBytes = []byte(in)
 	}
 
-	var privRSA *rsa.PrivateKey
-	if *priv != "" {
-		privRSA, err = keys.LoadPrivateKey(*priv)
+	var plain []byte
+
+	// Password-mode decryption
+	if *pass != "" {
+		plain, err = encrypto.DecryptWithPassword(encBytes, *pass)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "load private key:", err)
+			fmt.Fprintln(os.Stderr, "decrypt (password):", err)
 			os.Exit(1)
 		}
-	}
+	} else {
+		// Key-based decryption
+		if *priv == "" {
+			fmt.Fprintln(os.Stderr, "missing --priv (or provide --pass)")
+			fs.Usage()
+			os.Exit(2)
+		}
 
-	plain, err := encrypto.DecryptBlob(encBytes, privRSA, *pass)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "decrypt:", err)
-		os.Exit(1)
+		switch *keyType {
+		case "rsa":
+			var privRSA *rsa.PrivateKey
+			privRSA, err = keys.LoadPrivateKey(*priv)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "load private key:", err)
+				os.Exit(1)
+			}
+			plain, err = encrypto.DecryptBlob(encBytes, privRSA, "")
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "decrypt (RSA):", err)
+				os.Exit(1)
+			}
+
+		case "ec":
+			if *alg == "" {
+				fmt.Fprintln(os.Stderr, "EC decryption requires --alg")
+				os.Exit(2)
+			}
+			var ecPrivKey *ecdsa.PrivateKey
+			ecPrivKey, err = keys.LoadECPrivateKey(*priv)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "load EC private key:", err)
+				os.Exit(1)
+			}
+			plain, err = encrypto.DecryptEC(encBytes, ecPrivKey, *alg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "decrypt (EC):", err)
+				os.Exit(1)
+			}
+
+		case "kyber", "kyber768":
+			kyberPriv, err := os.ReadFile(*priv)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "load Kyber private key:", err)
+				os.Exit(1)
+			}
+			plain, err = encrypto.DecryptKyber768(encBytes, kyberPriv)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "decrypt (Kyber):", err)
+				os.Exit(1)
+			}
+
+		default:
+			fmt.Fprintf(os.Stderr, "unknown key type: %s\n", *keyType)
+			os.Exit(2)
+		}
 	}
 
 	te := encode.TUTF8
